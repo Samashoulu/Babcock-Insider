@@ -1,0 +1,15 @@
+.venv/
+.env
+__pycache__/
+*.py[cod]
+
+.git/
+.gitignore
+
+.vscode/
+
+*.mp4
+*.MP3
+
+.DS_Store
+Thumbs.db
