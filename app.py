@@ -26,9 +26,6 @@ EMBEDDING_MODEL = "nvidia/nemotron-3-embed-1b"
 DB_DIR = "faiss_index"
 HANDBOOK_PATH = "data/Babcock_Handbook.pdf"
 
-# Nemotron reasoning models leak a full chain-of-thought into the
-# response unless this literal control string is passed. Plain
-# instructions like "don't explain your reasoning" do NOT disable it.
 THINKING_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 #css part
@@ -66,9 +63,7 @@ st.markdown(
 )
 
 
-# ==========================================
-# EMBEDDINGS
-# ==========================================
+#embeddings part
 
 @st.cache_resource
 def init_embeddings():
@@ -94,10 +89,7 @@ except Exception as e:
     st.stop()
 
 
-# ==========================================
-# HANDBOOK PROCESSING
-# ==========================================
-
+#handbook part
 def process_handbook(file_path):
 
     if not os.path.exists(file_path):
@@ -140,10 +132,7 @@ def process_handbook(file_path):
     )
 
 
-# ==========================================
-# NVIDIA AI RESPONSE
-# ==========================================
-
+#response
 def generate_answer(question, documents):
 
     api_key = os.getenv("NVIDIA_API_KEY")
@@ -250,12 +239,7 @@ separate lines.
         "temperature": 0.1,
         "max_tokens": 500,
         "stream": True,
-        # This is the actual switch: Nemotron 3 / 3.5's chat template
-        # (inherited from the Qwen3 lineage) only reads this field to
-        # decide whether to emit a reasoning pass. Plain-text
-        # instructions in the system/user prompt (e.g. "/no_think",
-        # "detailed thinking off") are silently ignored by this model
-        # family — that's why the previous fix didn't work.
+       
         "chat_template_kwargs": {
             "enable_thinking": False
         }
@@ -312,18 +296,14 @@ separate lines.
 
             delta_obj = choices[0].get("delta", {})
 
-            # Some NIM deployments stream reasoning separately under
-            # "reasoning_content" instead of inside "content" — skip
-            # it explicitly so it can never end up on screen even if
-            # the model ignores /no_think.
+           
             delta = delta_obj.get("content", "")
 
             if delta:
 
                 raw_answer += delta
 
-                # Strip any <think>...</think> block that has fully
-                # closed so it's never shown, even as a fallback.
+              
                 visible_answer = THINKING_TAG_RE.sub(
                     "", raw_answer
                 ).strip()
@@ -337,9 +317,7 @@ separate lines.
             continue
 
 
-# ==========================================
-# SIDEBAR
-# ==========================================
+#bar
 
 with st.sidebar:
 
@@ -392,9 +370,7 @@ with st.sidebar:
         st.rerun()
 
 
-# ==========================================
-# MAIN INTERFACE
-# ==========================================
+#interface
 
 st.title("Babcock Insider")
 
@@ -404,9 +380,7 @@ st.caption(
 )
 
 
-# ==========================================
-# SESSION STATE
-# ==========================================
+#session
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -433,10 +407,7 @@ if "retriever" not in st.session_state:
         )
 
 
-# ==========================================
-# DISPLAY CHAT HISTORY
-# ==========================================
-
+#histroy
 for message in st.session_state.messages:
 
     with st.chat_message(
@@ -448,9 +419,7 @@ for message in st.session_state.messages:
         )
 
 
-# ==========================================
-# CHAT
-# ==========================================
+#chat - cat in french lol
 
 if prompt := st.chat_input(
     "Ask about registration deadlines, dressing codes, or hostels..."
@@ -584,3 +553,4 @@ if prompt := st.chat_input(
                 print(
                     f"Application error: {e}"
                 )
+#sorry about the previous joke, im just tired :(
