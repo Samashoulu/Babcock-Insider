@@ -9,10 +9,6 @@ from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
-# ==========================================
-# CONFIGURATION
-# ==========================================
-
 load_dotenv()
 
 st.set_page_config(
@@ -20,16 +16,13 @@ st.set_page_config(
     layout="centered"
 )
 
-MODEL_NAME = "nvidia/nemotron-3-nano-30b-a3b"
+MODEL_NAME = "nvidia/nemotron-3.5-lightning-30b-a3b"
 EMBEDDING_MODEL = "nvidia/nemotron-3-embed-1b"
 
 DB_DIR = "faiss_index"
 HANDBOOK_PATH = "data/Babcock_Handbook.pdf"
 
-
-# ==========================================
-# CUSTOM CSS
-# ==========================================
+#css
 
 st.markdown("""
 <style>
@@ -66,9 +59,7 @@ h1, h2, h3, p, span, label {
 """, unsafe_allow_html=True)
 
 
-# ==========================================
-# INITIALIZE EMBEDDINGS
-# ==========================================
+#embeddings
 
 @st.cache_resource
 def init_embeddings():
@@ -89,13 +80,11 @@ def init_embeddings():
 embeddings = init_embeddings()
 
 
-# ==========================================
-# PROCESS HANDBOOK
-# ==========================================
+#handbook
 
 def process_handbook(file_path):
 
-    # Load existing FAISS database
+
     if os.path.exists(DB_DIR):
 
         print(
@@ -114,7 +103,7 @@ def process_handbook(file_path):
         )
 
 
-    # Create FAISS database
+    #faiss part
     print(
         "First-time setup: "
         "Indexing and analyzing handbook..."
@@ -125,7 +114,7 @@ def process_handbook(file_path):
     docs = loader.load()
 
 
-    # Split handbook into chunks
+    
     text_splitter = RecursiveCharacterTextSplitter(
 
         chunk_size=1000,
@@ -138,7 +127,6 @@ def process_handbook(file_path):
     splits = text_splitter.split_documents(docs)
 
 
-    # Create vector database
     vectorstore = FAISS.from_documents(
 
         documents=splits,
@@ -148,7 +136,6 @@ def process_handbook(file_path):
     )
 
 
-    # Save database locally
     vectorstore.save_local(DB_DIR)
 
 
@@ -159,14 +146,10 @@ def process_handbook(file_path):
     )
 
 
-# ==========================================
-# DIRECT NVIDIA API GENERATION
-# ==========================================
-
+#api
 def generate_answer(question, documents):
 
     api_key = os.getenv("NVIDIA_API_KEY")
-
 
     if not api_key:
 
@@ -194,7 +177,6 @@ PAGE: {doc.metadata.get('page', 'Unknown')}
     )
 
 
-    # System instructions
     system_prompt = """
 You are Babcock Insider, a helpful and professional
 student policy and knowledge assistant.
@@ -206,21 +188,35 @@ STRICT RULES:
 
 1. Answer ONLY using the handbook context provided.
 
-2. Do NOT invent information.
+2. Do NOT invent information or make assumptions.
 
-3. Do NOT make assumptions.
-
-4. If the answer is not contained in the provided context,
+3. If the answer is not contained in the provided context,
 clearly say that you do not have enough information from
 the available handbook.
 
-5. When the answer is unavailable, advise the student to
-contact the appropriate university office or Student Affairs.
+4. When appropriate, advise the student to contact the
+relevant university office or Student Affairs.
 
-6. Be helpful, professional, encouraging, and concise.
+5. Be concise, direct, helpful, and professional.
 
-7. Do not claim information that is unsupported by the
-provided handbook context.
+6. Do NOT explain your reasoning process.
+
+7. Do NOT describe how you searched, analyzed, checked,
+or interpreted the handbook.
+
+8. Never say things such as:
+"I need to check..."
+"Let me look..."
+"I need to find..."
+"I need to search..."
+or similar reasoning statements.
+
+9. Never reveal internal reasoning, planning,
+or chain-of-thought.
+
+10. Give ONLY the final answer.
+
+11. Do not repeat information unnecessarily.
 
 You were created as a Retrieval-Augmented Generation (RAG)
 project to demonstrate trusted access to university policy
@@ -239,7 +235,7 @@ STUDENT QUESTION:
 {question}
 
 
-ANSWER:
+Give a direct final answer to the student.
 """
 
 
@@ -284,12 +280,13 @@ ANSWER:
 
         "temperature": 0.1,
 
-        "max_tokens": 700
+        "max_tokens": 500,
+
+        "stream": True
 
     }
 
 
-    # Send request directly to NVIDIA API
     response = requests.post(
 
         url,
@@ -298,9 +295,92 @@ ANSWER:
 
         json=payload,
 
+        stream=True,
+
         timeout=120
 
     )
+
+
+    if response.status_code != 200:
+
+        print(
+            "NVIDIA STATUS:",
+            response.status_code
+        )
+
+        print(
+            "NVIDIA RESPONSE:",
+            response.text
+        )
+
+
+    response.raise_for_status()
+
+
+    full_answer = ""
+
+
+    for line in response.iter_lines():
+
+        if line:
+
+            decoded_line = line.decode(
+                "utf-8"
+            )
+
+
+            if decoded_line.startswith(
+                "data: "
+            ):
+
+
+                data_string = decoded_line[
+                    6:
+                ]
+
+
+                if data_string == "[DONE]":
+
+                    break
+
+
+                import json
+
+
+                try:
+
+                    data = json.loads(
+                        data_string
+                    )
+
+
+                    delta = (
+
+                        data["choices"][0]
+                        ["delta"]
+                        .get(
+                            "content",
+                            ""
+                        )
+
+                    )
+
+
+                    if delta:
+
+                        full_answer += delta
+
+                        yield full_answer
+
+
+                except (
+                    json.JSONDecodeError,
+                    KeyError,
+                    IndexError
+                ):
+
+                    continue
 
 
     # Raise an error if the request failed
@@ -465,7 +545,7 @@ if prompt := st.chat_input(
 
             try:
 
-
+                
                 with st.spinner(
                     "Consulting the handbook..."
                 ):
@@ -477,20 +557,21 @@ if prompt := st.chat_input(
                             prompt
                         )
                     )
+                
+                response_placeholder = st.empty()
+                full_answer = ""
 
-
-                    # Generate answer using NVIDIA API
-                    answer = generate_answer(
-
-                        prompt,
-
-                        documents
-
+                for answer_chunk in generate_answer(
+                    prompt,
+                    documents
+                ):
+                    full_answer = answer_chunk
+                    response_placeholder.markdown(
+                        full_answer + "▌"
                     )
-
-
-                # Show answer
-                st.markdown(answer)
+                response_placeholder.markdown(
+                    full_answer
+                )
 
 
                 # Show sources
@@ -532,13 +613,14 @@ if prompt := st.chat_input(
 
 
                 # Save assistant message
+
                 st.session_state.messages.append(
 
                     {
 
                         "role": "assistant",
 
-                        "content": answer
+                        "content": full_answer
 
                     }
 
