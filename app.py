@@ -1,12 +1,16 @@
-import streamlit as st
+import json
 import os
+import re
+
 import requests
+import streamlit as st
 from dotenv import load_dotenv
 
 from langchain_nvidia_ai_endpoints import NVIDIAEmbeddings
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+
 
 
 load_dotenv()
@@ -22,75 +26,86 @@ EMBEDDING_MODEL = "nvidia/nemotron-3-embed-1b"
 DB_DIR = "faiss_index"
 HANDBOOK_PATH = "data/Babcock_Handbook.pdf"
 
-#css
+# Nemotron reasoning models leak a full chain-of-thought into the
+# response unless this literal control string is passed. Plain
+# instructions like "don't explain your reasoning" do NOT disable it.
+THINKING_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
-st.markdown("""
-<style>
+#css part
 
-/* Main Background */
-.stApp {
-    background-color: #0e1117;
-    color: #ffffff;
-}
+st.markdown(
+    """
+    <style>
 
-/* Text visibility */
-h1, h2, h3, p, span, label {
-    color: #ffffff !important;
-}
+    .stApp {
+        background-color: #0e1117;
+        color: #ffffff;
+    }
 
-/* Chat Input */
-.stChatInputContainer {
-    background-color: #1a1c23 !important;
-}
+    h1, h2, h3, p, span, label {
+        color: #ffffff !important;
+    }
 
-/* Sidebar */
-[data-testid="stSidebar"] {
-    background-color: #161920 !important;
-    border-right: 1px solid #262730;
-}
+    .stChatInputContainer {
+        background-color: #1a1c23 !important;
+    }
 
-/* Sidebar Text */
-[data-testid="stSidebar"] h1,
-[data-testid="stSidebar"] p {
-    color: #ffffff !important;
-}
+    [data-testid="stSidebar"] {
+        background-color: #161920 !important;
+        border-right: 1px solid #262730;
+    }
 
-</style>
-""", unsafe_allow_html=True)
+    [data-testid="stSidebar"] h1,
+    [data-testid="stSidebar"] p {
+        color: #ffffff !important;
+    }
+
+    </style>
+    """,
+    unsafe_allow_html=True
+)
 
 
-#embeddings
+# ==========================================
+# EMBEDDINGS
+# ==========================================
 
 @st.cache_resource
 def init_embeddings():
 
-    if not os.getenv("NVIDIA_API_KEY"):
-        st.error(
-            "Critical Error: NVIDIA_API_KEY not found in your .env file."
-        )
-        st.stop()
+    api_key = os.getenv("NVIDIA_API_KEY")
 
-    embeddings = NVIDIAEmbeddings(
+    if not api_key:
+        raise ValueError(
+            "NVIDIA_API_KEY not found in environment variables."
+        )
+
+    return NVIDIAEmbeddings(
         model=EMBEDDING_MODEL
     )
 
-    return embeddings
+
+try:
+    embeddings = init_embeddings()
+
+except Exception as e:
+    st.error("Unable to initialize NVIDIA embeddings.")
+    st.caption(f"Error: {e}")
+    st.stop()
 
 
-embeddings = init_embeddings()
-
-
-#handbook
+# ==========================================
+# HANDBOOK PROCESSING
+# ==========================================
 
 def process_handbook(file_path):
 
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(
+            f"Handbook not found: {file_path}"
+        )
 
     if os.path.exists(DB_DIR):
-
-        print(
-            "Pre-compiled database found. "
-            "Loading instantly..."
-        )
 
         vectorstore = FAISS.load_local(
             DB_DIR,
@@ -102,83 +117,55 @@ def process_handbook(file_path):
             search_kwargs={"k": 4}
         )
 
-
-    #faiss part
-    print(
-        "First-time setup: "
-        "Indexing and analyzing handbook..."
-    )
-
     loader = PyPDFLoader(file_path)
 
     docs = loader.load()
 
-
-    
     text_splitter = RecursiveCharacterTextSplitter(
-
         chunk_size=1000,
-
         chunk_overlap=200
-
     )
-
 
     splits = text_splitter.split_documents(docs)
 
-
     vectorstore = FAISS.from_documents(
-
         documents=splits,
-
         embedding=embeddings
-
     )
-
 
     vectorstore.save_local(DB_DIR)
 
-
     return vectorstore.as_retriever(
-
         search_kwargs={"k": 4}
-
     )
 
 
-#api
+# ==========================================
+# NVIDIA AI RESPONSE
+# ==========================================
+
 def generate_answer(question, documents):
 
     api_key = os.getenv("NVIDIA_API_KEY")
 
     if not api_key:
-
         raise ValueError(
-            "NVIDIA_API_KEY is missing from your .env file."
+            "NVIDIA_API_KEY is missing."
         )
 
-
-    # Combine retrieved handbook chunks
     context = "\n\n".join(
-
         [
-
             f"""
-SOURCE: {doc.metadata.get('source', 'Babcock Handbook')}
-PAGE: {doc.metadata.get('page', 'Unknown')}
+SOURCE: Babcock University Student Handbook
+PAGE: {doc.metadata.get("page", "Unknown")}
 
 {doc.page_content}
 """
-
             for doc in documents
-
         ]
-
     )
 
-
-    system_prompt = """
-You are Babcock Insider, a helpful and professional
+    system_prompt = """You are Babcock Insider, a helpful and professional
 student policy and knowledge assistant.
 
 Your purpose is to help students understand information
@@ -212,17 +199,16 @@ or interpreted the handbook.
 or similar reasoning statements.
 
 9. Never reveal internal reasoning, planning,
-or chain-of-thought.
+or chain-of-thought. Never output <think> tags.
 
 10. Give ONLY the final answer.
 
 11. Do not repeat information unnecessarily.
 
-You were created as a Retrieval-Augmented Generation (RAG)
-project to demonstrate trusted access to university policy
-documents.
+12. FORMAT: answer in short, separate lines — one point per
+line (a brief lead-in line if needed, then each distinct fact,
+condition, or step on its own line). Avoid long paragraphs.
 """
-
 
     user_prompt = f"""
 HANDBOOK CONTEXT:
@@ -235,166 +221,120 @@ STUDENT QUESTION:
 {question}
 
 
-Give a direct final answer to the student.
+Give a direct final answer to the student, formatted as short,
+separate lines.
 """
-
 
     url = (
         "https://integrate.api.nvidia.com/"
         "v1/chat/completions"
     )
 
-
     headers = {
-
         "Authorization": f"Bearer {api_key}",
-
         "Content-Type": "application/json"
-
     }
-
 
     payload = {
-
         "model": MODEL_NAME,
-
         "messages": [
-
             {
-
                 "role": "system",
-
                 "content": system_prompt
-
             },
-
             {
-
                 "role": "user",
-
                 "content": user_prompt
-
             }
-
         ],
-
         "temperature": 0.1,
-
         "max_tokens": 500,
-
-        "stream": True
-
+        "stream": True,
+        # This is the actual switch: Nemotron 3 / 3.5's chat template
+        # (inherited from the Qwen3 lineage) only reads this field to
+        # decide whether to emit a reasoning pass. Plain-text
+        # instructions in the system/user prompt (e.g. "/no_think",
+        # "detailed thinking off") are silently ignored by this model
+        # family — that's why the previous fix didn't work.
+        "chat_template_kwargs": {
+            "enable_thinking": False
+        }
     }
 
-
     response = requests.post(
-
         url,
-
         headers=headers,
-
         json=payload,
-
         stream=True,
-
         timeout=120
-
     )
-
 
     if response.status_code != 200:
 
-        print(
-            "NVIDIA STATUS:",
-            response.status_code
-        )
+        error_message = response.text
 
         print(
-            "NVIDIA RESPONSE:",
-            response.text
+            f"NVIDIA API Error "
+            f"{response.status_code}: "
+            f"{error_message}"
         )
 
+        raise requests.exceptions.RequestException(
+            f"NVIDIA API returned status "
+            f"{response.status_code}"
+        )
 
-    response.raise_for_status()
-
-
-    full_answer = ""
-
+    raw_answer = ""
 
     for line in response.iter_lines():
 
-        if line:
+        if not line:
+            continue
 
-            decoded_line = line.decode(
-                "utf-8"
-            )
+        decoded_line = line.decode("utf-8")
 
+        if not decoded_line.startswith("data: "):
+            continue
 
-            if decoded_line.startswith(
-                "data: "
-            ):
+        data_string = decoded_line[6:]
 
+        if data_string == "[DONE]":
+            break
 
-                data_string = decoded_line[
-                    6:
-                ]
+        try:
 
+            data = json.loads(data_string)
 
-                if data_string == "[DONE]":
+            choices = data.get("choices", [])
 
-                    break
+            if not choices:
+                continue
 
+            delta_obj = choices[0].get("delta", {})
 
-                import json
+            # Some NIM deployments stream reasoning separately under
+            # "reasoning_content" instead of inside "content" — skip
+            # it explicitly so it can never end up on screen even if
+            # the model ignores /no_think.
+            delta = delta_obj.get("content", "")
 
+            if delta:
 
-                try:
+                raw_answer += delta
 
-                    data = json.loads(
-                        data_string
-                    )
+                # Strip any <think>...</think> block that has fully
+                # closed so it's never shown, even as a fallback.
+                visible_answer = THINKING_TAG_RE.sub(
+                    "", raw_answer
+                ).strip()
 
+                yield visible_answer
 
-                    delta = (
+        except json.JSONDecodeError:
+            continue
 
-                        data["choices"][0]
-                        ["delta"]
-                        .get(
-                            "content",
-                            ""
-                        )
-
-                    )
-
-
-                    if delta:
-
-                        full_answer += delta
-
-                        yield full_answer
-
-
-                except (
-                    json.JSONDecodeError,
-                    KeyError,
-                    IndexError
-                ):
-
-                    continue
-
-
-    # Raise an error if the request failed
-    if response.status_code != 200:
-        print("NVIDIA STATUS:", response.status_code)
-        print("NVIDIA RESPONSE:", response.text)
-
-    response.raise_for_status()
-   
-    data = response.json()
-
-
-    # Return AI response
-    return data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError):
+            continue
 
 
 # ==========================================
@@ -408,28 +348,21 @@ with st.sidebar:
         width=120
     )
 
-
     st.title("Admin Panel")
-
 
     st.info(
         "Babcock Insider uses Retrieval-Augmented "
         "Generation (RAG) to ground AI responses "
-        "directly in university policy documents."
+        "in official university policy documents."
     )
 
+    if st.button("Index / Reload Handbook"):
 
-    # Index handbook
-    if st.button("Index/Reload Handbook"):
-
-
-        if os.path.exists(HANDBOOK_PATH):
-
+        try:
 
             with st.spinner(
-                "Analyzing handbook..."
+                "Preparing handbook database..."
             ):
-
 
                 st.session_state.retriever = (
                     process_handbook(
@@ -437,36 +370,33 @@ with st.sidebar:
                     )
                 )
 
+            st.success(
+                "Handbook database is ready!"
+            )
 
-                st.success(
-                    "Handbook database is ready!"
-                )
-
-
-        else:
+        except Exception as e:
 
             st.error(
-                "Missing Babcock_Handbook.pdf "
-                "inside the data folder."
+                "Unable to process the handbook."
+            )
+
+            print(
+                f"Handbook processing error: {e}"
             )
 
 
-    # Clear chat
     if st.button("Clear Chat"):
 
-
         st.session_state.messages = []
-
 
         st.rerun()
 
 
 # ==========================================
-# MAIN CHAT INTERFACE
+# MAIN INTERFACE
 # ==========================================
 
 st.title("Babcock Insider")
-
 
 st.caption(
     "Official Student Policy & Knowledge Assistant "
@@ -474,20 +404,44 @@ st.caption(
 )
 
 
-# Initialize chat history
-if "messages" not in st.session_state:
+# ==========================================
+# SESSION STATE
+# ==========================================
 
+if "messages" not in st.session_state:
     st.session_state.messages = []
 
 
-# Display previous messages
-for message in st.session_state.messages:
+if "retriever" not in st.session_state:
 
+    try:
+
+        st.session_state.retriever = (
+            process_handbook(
+                HANDBOOK_PATH
+            )
+        )
+
+    except Exception as e:
+
+        st.error(
+            "Unable to load the handbook database."
+        )
+
+        print(
+            f"Retriever initialization error: {e}"
+        )
+
+
+# ==========================================
+# DISPLAY CHAT HISTORY
+# ==========================================
+
+for message in st.session_state.messages:
 
     with st.chat_message(
         message["role"]
     ):
-
 
         st.markdown(
             message["content"]
@@ -499,142 +453,122 @@ for message in st.session_state.messages:
 # ==========================================
 
 if prompt := st.chat_input(
-
     "Ask about registration deadlines, dressing codes, or hostels..."
-
 ):
 
-
-    # Ensure handbook has been indexed
     if "retriever" not in st.session_state:
 
-
         st.warning(
-            "Please click 'Index/Reload Handbook' "
-            "in the sidebar first."
+            "The handbook database is not available."
         )
-
 
     else:
 
-
-        # Save user message
         st.session_state.messages.append(
-
             {
-
                 "role": "user",
-
                 "content": prompt
-
             }
-
         )
 
 
-        # Display user message
         with st.chat_message("user"):
-
 
             st.markdown(prompt)
 
 
-        # Assistant response
         with st.chat_message("assistant"):
-
 
             try:
 
-                
                 with st.spinner(
                     "Consulting the handbook..."
                 ):
 
-
-                    # Retrieve relevant handbook sections
                     documents = (
                         st.session_state.retriever.invoke(
                             prompt
                         )
                     )
-                
+
+
                 response_placeholder = st.empty()
+
                 full_answer = ""
+
 
                 for answer_chunk in generate_answer(
                     prompt,
                     documents
                 ):
+
                     full_answer = answer_chunk
+
                     response_placeholder.markdown(
                         full_answer + "▌"
                     )
-                response_placeholder.markdown(
-                    full_answer
-                )
 
 
-                # Show sources
+                if full_answer:
+
+                    response_placeholder.markdown(
+                        full_answer
+                    )
+
+                else:
+
+                    full_answer = (
+                        "I could not generate an answer "
+                        "from the available handbook context."
+                    )
+
+                    response_placeholder.markdown(
+                        full_answer
+                    )
+
+
                 with st.expander(
                     "Source Verification"
                 ):
 
-
                     for i, doc in enumerate(documents):
 
-
-                        source = doc.metadata.get(
-
-                            "source",
-
-                            "Babcock Handbook"
-
-                        )
-
-
                         page = doc.metadata.get(
-
                             "page",
-
                             "N/A"
-
                         )
+
+
+                        if isinstance(page, int):
+
+                            page = page + 1
 
 
                         st.write(
-
-                            f"Ref {i + 1}: "
-
-                            f"{source} "
-
-                            f"(Page {page})"
-
+                            f"**Ref {i + 1}:** "
+                            f"Babcock University "
+                            f"Student Handbook "
+                            f"(PDF Page {page})"
                         )
 
 
-                # Save assistant message
-
                 st.session_state.messages.append(
-
                     {
-
                         "role": "assistant",
-
                         "content": full_answer
-
                     }
-
                 )
 
 
             except requests.exceptions.RequestException as e:
 
-
                 st.error(
-                    "Unable to contact the NVIDIA AI service. "
-                    "Please try again."
+                    "Unable to contact the NVIDIA AI service."
                 )
 
+                st.caption(
+                    "Please try again in a moment."
+                )
 
                 print(
                     f"NVIDIA API error: {e}"
@@ -643,11 +577,9 @@ if prompt := st.chat_input(
 
             except Exception as e:
 
-
                 st.error(
                     "An unexpected error occurred."
                 )
-
 
                 print(
                     f"Application error: {e}"
